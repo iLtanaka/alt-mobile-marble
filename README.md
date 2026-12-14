@@ -2,13 +2,25 @@
 
 Port of **ALT Mobile Sisyphus (Phosh / glibc / systemd)** for the **Xiaomi Poco F5 / Redmi Note 12 Turbo** (`xiaomi-marble`, Qualcomm Snapdragon 7+ Gen 2 / SM7475).
 
-Based on mainline Linux kernel 7.2.8 (`linux-marble`), U-Boot chainloaded via ABL, and the `marble-device-support` hardware layer.
+U-Boot is chainloaded via ABL. There are two ways to run ALT:
+
+* **ALT packages** (`kernel/`, `device/`): ALT's own kernel package
+  `kernel-image-qualcomm-sm7475` (Linux 7.3.7 from the
+  [linux-marble](https://github.com/iLtanaka/linux-marble) `marble-7.3`
+  branch) and the `device-xiaomi-marble` configuration package, installed
+  in the ALT root like any other package. This is the setup aimed at ALT
+  Sisyphus.
+* **postmarketOS kernel** (`scripts/`): the ALT root filesystem on a spare
+  partition, booted with the Linux 7.2.8 kernel, modules and firmware of
+  the postmarketOS installation on the same phone. The installation steps
+  below describe this setup.
 
 ---
 
 ## Hardware Status
 
-All core hardware components are tested and functional:
+The table describes the postmarketOS kernel setup (Linux 7.2.8). For the
+ALT kernel package see [kernel/README.md](kernel/README.md#status).
 
 | Subsystem | Status | Details |
 |---|---|---|
@@ -21,7 +33,8 @@ All core hardware components are tested and functional:
 | **Sensors** | Working | Qualcomm SSC/SLPI: accelerometer, proximity, light, compass |
 | **Wi-Fi** | Working | QCA6490 (2.4 GHz & 5 GHz) |
 | **Bluetooth** | Working | WCN6855 HCI |
-| **Battery & Charging** | Working | Capacity reporting, deep suspend, fast charging |
+| **Battery & Charging** | Working | Capacity reporting, fast charging |
+| **Suspend** | Not working | Deep sleep is selected, but the phone does not resume from it |
 
 ### Hardware Test Suite Verification
 
@@ -52,6 +65,23 @@ PASS suspend      deep sleep selected
 PASS firmware     no missing firmware
 SUMMARY: 0 failed
 ```
+
+The `suspend` check only confirms that deep sleep is the selected mode; it
+does not suspend the phone.
+
+---
+
+## ALT Packages
+
+* [`kernel/`](kernel/README.md): gear layout of `kernel-image-qualcomm-sm7475`,
+  following `kernel-image-qualcomm-sdm845`, with a script that writes the
+  patch from a linux-marble clone and a cross build for x86_64 hosts.
+* [`device/`](device/): `device-xiaomi-marble`, the ALSA UCM, udev,
+  systemd, NetworkManager and module configuration for the phone.
+* [`patches/`](patches/README.md): libqmi, ModemManager (GNSS) and
+  iio-sensor-proxy (SSC sensors) changes.
+* [`boot/alt-pkg.conf`](boot/alt-pkg.conf): example U-Boot extlinux entry
+  for the packaged kernel.
 
 ---
 
@@ -158,7 +188,7 @@ EOF
 
 **No 5 GHz Wi-Fi.** ath11k prefers a generic `board-2.bin` over our `board.bin`, and that generic file has no marble board id. The installation script renames the WCN6855 `hw2.1/board-2.bin`, but a `linux-firmware` update restores it.
 
-**No sensors.** They are behind the SLPI: ALT needs `libssc` and an `iio-sensor-proxy` built with SSC support. Stock ALT ships neither, so `iio-sensor-proxy` never starts. GPS additionally needs the patched `libqmi` and `ModemManager`.
+**No sensors.** They are behind the SLPI: ALT needs `libssc` and an `iio-sensor-proxy` built with SSC support. Stock ALT builds `iio-sensor-proxy` without SSC support (see `patches/`), so it finds no sensors. GPS additionally needs the patched `libqmi` and `ModemManager`.
 
 ---
 
