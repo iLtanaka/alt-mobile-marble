@@ -1,0 +1,14 @@
+--- a/iio-sensor-proxy.spec
++++ b/iio-sensor-proxy.spec
+@@ -4,7 +4,11 @@
+ %define rdn_name net.hadess.SensorProxy
+ 
+ # QRTR bus unavailable. Make sure access to AF_QIPCRTR address family is granted
++%ifarch aarch64
++%def_enable ssc_support
++%else
+ %def_disable ssc_support
++%endif
+ %def_enable gtk_doc
+ %def_disable gtk_tests
+ %def_enable check

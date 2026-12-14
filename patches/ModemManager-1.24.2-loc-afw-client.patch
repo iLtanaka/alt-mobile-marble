@@ -1,0 +1,201 @@
+From c78adbb8d98a57be4b0ff83f8edaf2a95ffe89f3 Mon Sep 17 00:00:00 2001
+From: Tatsuki Tanaka <tatsuki@tanakatatsuki.dev>
+Date: Mon, 14 Dec 2026 09:38:04 +0800
+Subject: [PATCH] shared-qmi: unlock AFW-gated GNSS engines at LOC start
+
+Backport of ModemManager MR !1463 (Jorijn van der Graaf) to 1.24.2.
+Register LOC events as an application framework (AFW) client before
+QMI_LOC_START; SM7475 (Xiaomi POCO F5) rejects positioning for other
+clients. 1.24.2 only registers for NMEA events, so the event mask is
+kept as it was; the retry without client identification is kept.
+---
+ src/mm-shared-qmi.c | 131 +++++++++++++++++++++++++++-----------------
+ 1 file changed, 82 insertions(+), 49 deletions(-)
+
+diff --git a/src/mm-shared-qmi.c b/src/mm-shared-qmi.c
+index 4fd92cb..73b816d 100644
+--- a/src/mm-shared-qmi.c
++++ b/src/mm-shared-qmi.c
+@@ -5591,33 +5591,64 @@ pds_gps_service_state_start_ready (QmiClientPds *client,
+     qmi_message_pds_set_auto_tracking_state_input_unref (input);
+ }
+ 
++static void loc_register_events_ready (QmiClientLoc *client, GAsyncResult *res, GTask *task);
++
++/* Send the LOC event registration, optionally identifying as an
++ * application framework ("AFW", i.e. the Android framework) client: some
++ * GNSS engines (e.g. gnss8 in the SM7635) only allow positioning for AFW
++ * clients, and reject both event registration and QMI_LOC_START for
++ * unidentified clients. */
+ static void
+-loc_register_events_ready (QmiClientLoc *client,
+-                           GAsyncResult *res,
+-                           GTask        *task)
++gps_engine_loc_register_events (QmiClientLoc *client,
++                                GTask        *task,
++                                gboolean      identify)
+ {
+-    MMSharedQmi                       *self;
+-    Private                           *priv;
+-    QmiMessageLocRegisterEventsOutput *output;
+-    GError                            *error = NULL;
++    QmiMessageLocRegisterEventsInput *input;
+ 
+-   output = qmi_client_loc_register_events_finish (client, res, &error);
+-   if (!output) {
++    input = qmi_message_loc_register_events_input_new ();
++    qmi_message_loc_register_events_input_set_event_registration_mask (
++        input, QMI_LOC_EVENT_REGISTRATION_FLAG_NMEA, NULL);
++    if (identify) {
++        qmi_message_loc_register_events_input_set_client_type (input, QMI_LOC_CLIENT_TYPE_AFW, NULL);
++        qmi_message_loc_register_events_input_set_client_string_id (input, "MM", NULL);
++    }
++    g_task_set_task_data (task, GUINT_TO_POINTER (identify), NULL);
++    qmi_client_loc_register_events (client,
++                                    input,
++                                    10,
++                                    NULL,
++                                    (GAsyncReadyCallback) loc_register_events_ready,
++                                    task);
++    qmi_message_loc_register_events_input_unref (input);
++}
++
++static void
++loc_start_ready (QmiClientLoc *client,
++                 GAsyncResult *res,
++                 GTask        *task)
++{
++    MMSharedQmi              *self;
++    Private                  *priv;
++    QmiMessageLocStartOutput *output;
++    GError                   *error = NULL;
++
++    output = qmi_client_loc_start_finish (client, res, &error);
++    if (!output) {
+         g_prefix_error (&error, "QMI operation failed: ");
+         g_task_return_error (task, error);
+         g_object_unref (task);
+         return;
+-   }
++    }
+ 
+-    if (!qmi_message_loc_register_events_output_get_result (output, &error)) {
+-        g_prefix_error (&error, "Couldn't not register tracking events: ");
++    if (!qmi_message_loc_start_output_get_result (output, &error)) {
++        g_prefix_error (&error, "Couldn't start GPS engine: ");
+         g_task_return_error (task, error);
+         g_object_unref (task);
+-        qmi_message_loc_register_events_output_unref (output);
++        qmi_message_loc_start_output_unref (output);
+         return;
+     }
+ 
+-    qmi_message_loc_register_events_output_unref (output);
++    qmi_message_loc_start_output_unref (output);
+ 
+     self = g_task_get_source_object (task);
+     priv = get_private (self);
+@@ -5636,15 +5667,16 @@ loc_register_events_ready (QmiClientLoc *client,
+ }
+ 
+ static void
+-loc_start_ready (QmiClientLoc *client,
+-                 GAsyncResult *res,
+-                 GTask        *task)
++loc_register_events_ready (QmiClientLoc *client,
++                           GAsyncResult *res,
++                           GTask        *task)
+ {
+-    QmiMessageLocRegisterEventsInput *input;
+-    QmiMessageLocStartOutput         *output;
+-    GError                           *error = NULL;
++    MMSharedQmi                       *self;
++    QmiMessageLocRegisterEventsOutput *output;
++    QmiMessageLocStartInput           *input;
++    GError                            *error = NULL;
+ 
+-    output = qmi_client_loc_start_finish (client, res, &error);
++    output = qmi_client_loc_register_events_finish (client, res, &error);
+     if (!output) {
+         g_prefix_error (&error, "QMI operation failed: ");
+         g_task_return_error (task, error);
+@@ -5652,26 +5684,38 @@ loc_start_ready (QmiClientLoc *client,
+         return;
+     }
+ 
+-    if (!qmi_message_loc_start_output_get_result (output, &error)) {
+-        g_prefix_error (&error, "Couldn't start GPS engine: ");
++    if (!qmi_message_loc_register_events_output_get_result (output, &error)) {
++        qmi_message_loc_register_events_output_unref (output);
++        /* Engines predating the client identification TLVs may reject the
++         * identified registration; retry once without identifying, which
++         * matches what was always sent before */
++        if (g_task_get_task_data (task)) {
++            self = g_task_get_source_object (task);
++            mm_obj_dbg (self, "couldn't register location events as AFW client: %s; retrying without client identification", error->message);
++            g_clear_error (&error);
++            gps_engine_loc_register_events (client, task, FALSE);
++            return;
++        }
++        g_prefix_error (&error, "Couldn't register location events: ");
+         g_task_return_error (task, error);
+         g_object_unref (task);
+-        qmi_message_loc_start_output_unref (output);
+         return;
+     }
+ 
+-    qmi_message_loc_start_output_unref (output);
++    qmi_message_loc_register_events_output_unref (output);
+ 
+-    input = qmi_message_loc_register_events_input_new ();
+-    qmi_message_loc_register_events_input_set_event_registration_mask (
+-        input, QMI_LOC_EVENT_REGISTRATION_FLAG_NMEA, NULL);
+-    qmi_client_loc_register_events (client,
+-                                    input,
+-                                    10,
+-                                    NULL,
+-                                    (GAsyncReadyCallback) loc_register_events_ready,
+-                                    task);
+-    qmi_message_loc_register_events_input_unref (input);
++    input = qmi_message_loc_start_input_new ();
++    qmi_message_loc_start_input_set_session_id (input, DEFAULT_LOC_SESSION_ID, NULL);
++    qmi_message_loc_start_input_set_intermediate_report_state (input, QMI_LOC_INTERMEDIATE_REPORT_STATE_DISABLE, NULL);
++    qmi_message_loc_start_input_set_minimum_interval_between_position_reports (input, 1000, NULL);
++    qmi_message_loc_start_input_set_fix_recurrence_type (input, QMI_LOC_FIX_RECURRENCE_TYPE_REQUEST_PERIODIC_FIXES, NULL);
++    qmi_client_loc_start (client,
++                          input,
++                          10,
++                          NULL,
++                          (GAsyncReadyCallback) loc_start_ready,
++                          task);
++    qmi_message_loc_start_input_unref (input);
+ }
+ 
+ static void
+@@ -5711,20 +5755,9 @@ start_gps_engine (MMSharedQmi         *self,
+                                         MM_PORT_QMI_FLAG_DEFAULT,
+                                         NULL);
+     if (client) {
+-        QmiMessageLocStartInput *input;
+-
+-        input = qmi_message_loc_start_input_new ();
+-        qmi_message_loc_start_input_set_session_id (input, DEFAULT_LOC_SESSION_ID, NULL);
+-        qmi_message_loc_start_input_set_intermediate_report_state (input, QMI_LOC_INTERMEDIATE_REPORT_STATE_DISABLE, NULL);
+-        qmi_message_loc_start_input_set_minimum_interval_between_position_reports (input, 1000, NULL);
+-        qmi_message_loc_start_input_set_fix_recurrence_type (input, QMI_LOC_FIX_RECURRENCE_TYPE_REQUEST_PERIODIC_FIXES, NULL);
+-        qmi_client_loc_start (QMI_CLIENT_LOC (client),
+-                              input,
+-                              10,
+-                              NULL,
+-                              (GAsyncReadyCallback) loc_start_ready,
+-                              task);
+-        qmi_message_loc_start_input_unref (input);
++        /* Register events before starting; register-before-start is the
++         * order the Qualcomm location HAL uses */
++        gps_engine_loc_register_events (QMI_CLIENT_LOC (client), task, TRUE);
+         return;
+     }
+ 
+-- 
+2.55.0
+
